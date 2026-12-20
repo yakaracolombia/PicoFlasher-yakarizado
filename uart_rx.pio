@@ -1,0 +1,28 @@
+;
+; Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
+;
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; UART RX por software (8N1), sin usar el periférico de UART de hardware: GP8 solo tiene función
+; de UART1 TX, no RX, así que para escuchar ahí el texto que saca XeLL hace falta un PIO que lea
+; el pin como entrada genérica. Programa estándar de pico-examples (pio/uart_rx), sin cambios.
+
+.program uart_rx
+
+; Fuera de este .pio: baud configurable por software (el divisor de reloj se calcula en C),
+; 8N1 fijo. No soporta condiciones de "break".
+
+start:
+    wait 0 pin 0        ; Espera a que empiece el bit de arranque (start bit)
+    set x, 7    [10]    ; Cuenta 8 bits; retraso hasta la mitad del primer bit de dato
+bitloop:                ; 8 veces
+    in pins, 1          ; Mete el bit en el ISR
+    jmp x-- bitloop [6] ; Cada vuelta dura 8 ciclos
+    jmp pin good_stop   ; El bit de parada (stop bit) debería estar en alto
+
+    irq 4 rel           ; Error de trama (o un "break"): se señala y se espera a que la línea
+    wait 1 pin 0        ; vuelva a su estado de reposo (alto) antes de reintentar
+    jmp start           ; sin empujar nada: el byte con error no vale
+
+good_stop:               ; Sin retraso antes de volver a "start": conviene algo de margen por
+    push                 ; si el reloj del que transmite es un poco más rápido que el nuestro

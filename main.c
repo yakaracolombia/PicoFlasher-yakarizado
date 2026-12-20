@@ -32,6 +32,8 @@
 #include "pins.h"
 
 #include "post.pio.h"
+#include "uart_rx.pio.h"
+#include "xell.h"
 
 #define QUEUE_CMD_READ_NAND 0
 #define QUEUE_CMD_WRITE_NAND 1
@@ -95,6 +97,10 @@ queue_t usb_queue;
 #define READ_FLASH_STREAM 0x04
 
 #define GET_POST 0x80
+
+#define START_XELL_UART 0x90  // pone GP8 a escuchar el texto de XeLL (apaga el lector de POST codes)
+#define STOP_XELL_UART 0x91   // deja GP8 otra vez como lector de POST codes
+#define GET_CPU_KEY 0x92      // 1 byte "¿ya está?" + si está, 16 bytes de CPU key + 1 byte de LDV
 
 #define EMMC_DETECT 0x50
 #define EMMC_INIT 0x51
@@ -186,8 +192,13 @@ static uint8_t post_put;
 static uint8_t post_get;
 static uint8_t post_buf[0x100] = {0};
 
+// Declarada aquí para que post_buffer() la vea: a qué programa pertenece el FIFO de pio0 sm0
+// cambia según el modo (ver "CPU key de XeLL por UART" más abajo), nunca hay que leerlo de los dos.
+static bool xell_listening = false;
+
 void post_buffer()
 {
+	if (xell_listening) return;
 	for (int i = 0; i <= 8; i++)
 	{
 		if (pio_sm_is_rx_fifo_empty(pio0, 0))
@@ -287,6 +298,32 @@ void tud_cdc_rx_cb(uint8_t itf)
 					tud_cdc_write(post_buf, post_put);
 				}
 				post_get = post_put = 0;
+			}
+		}
+		else if (cmd.cmd == START_XELL_UART)
+		{
+			xell_uart_start();
+		}
+		else if (cmd.cmd == STOP_XELL_UART)
+		{
+			xell_uart_stop();
+		}
+		else if (cmd.cmd == GET_CPU_KEY)
+		{
+			uint8_t ready = xell_complete(&xell_info) ? 1 : 0;
+			tud_cdc_write(&ready, 1);
+			if (ready)
+			{
+				uint8_t key[16];
+				for (int i = 0; i < 16; i++)
+				{
+					char hi = xell_info.key[i * 2], lo = xell_info.key[i * 2 + 1];
+					key[i] = (uint8_t)(((hi <= '9' ? hi - '0' : hi - 'A' + 10) << 4)
+							  | (lo <= '9' ? lo - '0' : lo - 'A' + 10));
+				}
+				tud_cdc_write(key, 16);
+				uint8_t ldv = (uint8_t)xell_ldv(&xell_info);
+				tud_cdc_write(&ldv, 1);
 			}
 		}
 		if (cmd.cmd == ISD1200_INIT)
@@ -521,6 +558,74 @@ int post_init()
     pio_sm_set_enabled(pio0, 0, true);
 }
 
+// --- CPU key de XeLL por UART (en GP8, el mismo pin de SMC_POST_0) -------------------------
+//
+// GP8 solo tiene función de hardware UART1 TX, no RX: para escuchar ahí el texto de XeLL (115200
+// 8N1) hace falta un UART por software, con el PIO de uart_rx.pio. Ese mismo pin, y el mismo slot
+// de PIO (pio0 sm 0), los usa post_init() para leer los códigos POST del SMC (bus paralelo de 8
+// bits, GP8..GP15): los dos modos son mutuamente excluyentes, nunca a la vez.
+#define XELL_BAUD 115200
+static XellInfo xell_info;
+static char xell_line[128];
+static uint32_t xell_line_len = 0;
+
+void xell_uart_start(void)
+{
+	if (xell_listening) return;
+	xell_reset(&xell_info);
+	xell_line_len = 0;
+
+	pio_sm_set_enabled(pio0, 0, false);  // el lector de POST codes usa el mismo pin y el mismo SM
+	pio_clear_instruction_memory(pio0);
+
+	int offset = pio_add_program(pio0, &uart_rx_program);
+	pio_sm_config c = uart_rx_program_get_default_config(offset);
+	sm_config_set_in_pins(&c, SMC_POST_0);
+	sm_config_set_jmp_pin(&c, SMC_POST_0);
+	sm_config_set_in_shift(&c, true, false, 32);  // a la derecha: el byte queda en los 8 bits altos
+	sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+	float div = (float)clock_get_hz(clk_sys) / (8.f * XELL_BAUD);
+	sm_config_set_clkdiv(&c, div);
+
+	pio_gpio_init(pio0, SMC_POST_0);
+	gpio_set_dir(SMC_POST_0, false);
+	gpio_pull_up(SMC_POST_0);  // sin cable no debe recoger ruido (igual que en el ESP32)
+
+	pio_sm_init(pio0, 0, offset, &c);
+	pio_sm_set_enabled(pio0, 0, true);
+	xell_listening = true;
+}
+
+void xell_uart_stop(void)
+{
+	if (!xell_listening) return;
+	pio_sm_set_enabled(pio0, 0, false);
+	pio_clear_instruction_memory(pio0);
+	xell_listening = false;
+	post_init();  // vuelve a dejar el mismo SM leyendo códigos POST, como al arrancar
+}
+
+// Agrupa los bytes sueltos del PIO en líneas (XeLL las termina en '\n') y las pasa a xell_feed.
+void xell_uart_poll(void)
+{
+	if (!xell_listening) return;
+	while (!pio_sm_is_rx_fifo_empty(pio0, 0)) {
+		uint32_t word = pio_sm_get(pio0, 0);
+		char received = (char)(word >> 24);
+		if (received == '\n' || received == '\r') {
+			if (xell_line_len > 0) {
+				xell_line[xell_line_len] = 0;
+				xell_feed(&xell_info, xell_line);
+				xell_line_len = 0;
+			}
+		} else if (xell_line_len < sizeof(xell_line) - 1) {
+			xell_line[xell_line_len++] = received;
+		} else {
+			xell_line_len = 0;  // línea demasiado larga: no es una de las que nos importan, se descarta
+		}
+	}
+}
+
 int main(void)
 {
 	vreg_set_voltage(VREG_VOLTAGE_1_15);
@@ -541,6 +646,7 @@ int main(void)
 	while (1)
 	{
 		post_buffer();
+		xell_uart_poll();
 		tud_task();
 		stream();
 	}
