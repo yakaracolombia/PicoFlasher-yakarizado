@@ -1,0 +1,18 @@
+{
+	"folders": [
+		{
+			"name": "PicoFlasher-yakarizado",
+			"path": "."
+		}
+	],
+	"settings": {
+		"C_Cpp.default.compilerPath": "${config:raspberry-pi-pico.toolchainPath}/bin/arm-none-eabi-gcc"
+	},
+	"extensions": {
+		"recommendations": [
+			"raspberry-pi.raspberry-pi-pico",
+			"marus25.cortex-debug",
+			"ms-vscode.cmake-tools"
+		]
+	}
+}

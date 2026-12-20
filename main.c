@@ -101,6 +101,10 @@ queue_t usb_queue;
 #define START_XELL_UART 0x90  // pone GP8 a escuchar el texto de XeLL (apaga el lector de POST codes)
 #define STOP_XELL_UART 0x91   // deja GP8 otra vez como lector de POST codes
 #define GET_CPU_KEY 0x92      // 1 byte "¿ya está?" + si está, 16 bytes de CPU key + 1 byte de LDV
+// 4 bytes "YKZD" + 1 byte de versión de este set de funciones (hoy 1): así la app distingue este
+// fork (con CPU key por UART) de un PicoFlasher normal, en vez de deducirlo de un timeout.
+#define GET_CAPABILITIES 0x93
+#define YAKARIZADO_FEATURES_VERSION 1
 
 #define EMMC_DETECT 0x50
 #define EMMC_INIT 0x51
@@ -195,6 +199,9 @@ static uint8_t post_buf[0x100] = {0};
 // Declarada aquí para que post_buffer() la vea: a qué programa pertenece el FIFO de pio0 sm0
 // cambia según el modo (ver "CPU key de XeLL por UART" más abajo), nunca hay que leerlo de los dos.
 static bool xell_listening = false;
+static XellInfo xell_info;
+void xell_uart_start(void);
+void xell_uart_stop(void);
 
 void post_buffer()
 {
@@ -325,6 +332,11 @@ void tud_cdc_rx_cb(uint8_t itf)
 				uint8_t ldv = (uint8_t)xell_ldv(&xell_info);
 				tud_cdc_write(&ldv, 1);
 			}
+		}
+		else if (cmd.cmd == GET_CAPABILITIES)
+		{
+			uint8_t reply[5] = {'Y', 'K', 'Z', 'D', YAKARIZADO_FEATURES_VERSION};
+			tud_cdc_write(reply, sizeof(reply));
 		}
 		if (cmd.cmd == ISD1200_INIT)
 		{
@@ -565,7 +577,6 @@ int post_init()
 // de PIO (pio0 sm 0), los usa post_init() para leer los códigos POST del SMC (bus paralelo de 8
 // bits, GP8..GP15): los dos modos son mutuamente excluyentes, nunca a la vez.
 #define XELL_BAUD 115200
-static XellInfo xell_info;
 static char xell_line[128];
 static uint32_t xell_line_len = 0;
 
