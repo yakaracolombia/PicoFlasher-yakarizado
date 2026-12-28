@@ -14,121 +14,100 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+// SPI con la consola por PIO y DMA, con la idea y el programa PIO de hax360/PicoFlasher (GPL-2.0,
+// Mate Kukri). Va en pio1: pio0 es para los códigos POST / UART de XeLL y el ISD.
+
 #include "pico/stdlib.h"
+#include "hardware/dma.h"
+#include "hardware/pio.h"
 #include "pins.h"
+#include "spiex.h"
+#include "xbox_spi.pio.h"
 
-#if 0
-#include "pio_spi.h"
-
-pio_spi_inst_t spi;
-
-void spiex_init()
-{
-	pio_spi_init(&spi, pio0, 0, 18.f, 8, SPI_LSB_FIRST, false, false, SPI_SS_N, SPI_MOSI, SPI_MISO);
-}
-
-void spiex_deinit()
-{
-	pio_remove_program(spi.pio, &spi_cpha0_cs_program, spi.prog);
-}
-
-uint32_t spiex_read_reg(uint8_t reg)
-{
-	uint8_t txbuf[] = {(reg << 2) | 1, 0xFF, 0x00, 0x00, 0x00, 0x00};
-	uint8_t rxbuf[sizeof(txbuf)];
-
-	pio_spi_write8_read8_blocking(&spi, txbuf, rxbuf, sizeof(txbuf));
-
-	return *(uint32_t *)&rxbuf[2];
-}
-
-void spiex_write_reg(uint8_t reg, uint32_t val)
-{
-	uint8_t txbuf[] = {(reg << 2) | 2, 0x00, 0x00, 0x00, 0x00};
-
-	*(uint32_t *)&txbuf[1] = val;
-
-	pio_spi_write8_blocking(&spi, txbuf, sizeof(txbuf));
-}
-#endif
-#include "hardware/spi.h"
+#define XBOX_SPI_PIO pio1
+#define XBOX_SPI_SM 0
 
 extern void xbox_stop_smc();
 
+static int program_offset = -1;
+static int tx_channel = -1, rx_channel = -1;
+
 void spiex_init()
 {
-	spi_init(spi0, 28 * 1000 * 1000);
+	if (program_offset >= 0)
+		return;
 
-	gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
-	gpio_pull_up(SPI_MISO);
-	gpio_init(SPI_SS_N);
-	gpio_set_function(SPI_CLK, GPIO_FUNC_SPI);
-	gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
+	program_offset = pio_add_program(XBOX_SPI_PIO, &xbox_spi_program);
+	// Divisor 1 con clk_sys a 150 MHz: SPI a 25 MHz.
+	xbox_spi_init(XBOX_SPI_PIO, XBOX_SPI_SM, program_offset, 1, SPI_SS_N, SPI_CLK, SPI_MOSI, SPI_MISO);
 
-	gpio_init(SPI_SS_N);
-	gpio_put(SPI_SS_N, 1);
-	gpio_set_dir(SPI_SS_N, GPIO_OUT);
+	if (tx_channel < 0)
+	{
+		tx_channel = dma_claim_unused_channel(true);
+		dma_channel_config tc = dma_channel_get_default_config(tx_channel);
+		channel_config_set_transfer_data_size(&tc, DMA_SIZE_32);
+		channel_config_set_dreq(&tc, pio_get_dreq(XBOX_SPI_PIO, XBOX_SPI_SM, true));
+		dma_channel_configure(tx_channel, &tc, &XBOX_SPI_PIO->txf[XBOX_SPI_SM], NULL, 0, false);
+
+		rx_channel = dma_claim_unused_channel(true);
+		dma_channel_config rc = dma_channel_get_default_config(rx_channel);
+		channel_config_set_transfer_data_size(&rc, DMA_SIZE_32);
+		channel_config_set_read_increment(&rc, false);
+		channel_config_set_write_increment(&rc, true);
+		channel_config_set_dreq(&rc, pio_get_dreq(XBOX_SPI_PIO, XBOX_SPI_SM, false));
+		dma_channel_configure(rx_channel, &rc, NULL, &XBOX_SPI_PIO->rxf[XBOX_SPI_SM], 0, false);
+	}
+}
+
+// Espera a que salga todo lo encolado: la máquina se queda parada pidiendo la orden siguiente.
+static void spiex_flush()
+{
+	uint32_t stalled = 1u << (PIO_FDEBUG_TXSTALL_LSB + XBOX_SPI_SM);
+	XBOX_SPI_PIO->fdebug = stalled;
+	while (!(XBOX_SPI_PIO->fdebug & stalled))
+		tight_loop_contents();
 }
 
 void spiex_deinit()
 {
-	spi_deinit(spi0);
-}
+	if (program_offset < 0)
+		return;
 
-static uint8_t lsb2msb[] = 
-{
-	0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0, 0x10, 0x90, 0x50, 0xd0, 0x30, 0xb0, 0x70, 0xf0, 
-	0x08, 0x88, 0x48, 0xc8, 0x28, 0xa8, 0x68, 0xe8, 0x18, 0x98, 0x58, 0xd8, 0x38, 0xb8, 0x78, 0xf8, 
-	0x04, 0x84, 0x44, 0xc4, 0x24, 0xa4, 0x64, 0xe4, 0x14, 0x94, 0x54, 0xd4, 0x34, 0xb4, 0x74, 0xf4, 
-	0x0c, 0x8c, 0x4c, 0xcc, 0x2c, 0xac, 0x6c, 0xec, 0x1c, 0x9c, 0x5c, 0xdc, 0x3c, 0xbc, 0x7c, 0xfc, 
-	0x02, 0x82, 0x42, 0xc2, 0x22, 0xa2, 0x62, 0xe2, 0x12, 0x92, 0x52, 0xd2, 0x32, 0xb2, 0x72, 0xf2, 
-	0x0a, 0x8a, 0x4a, 0xca, 0x2a, 0xaa, 0x6a, 0xea, 0x1a, 0x9a, 0x5a, 0xda, 0x3a, 0xba, 0x7a, 0xfa, 
-	0x06, 0x86, 0x46, 0xc6, 0x26, 0xa6, 0x66, 0xe6, 0x16, 0x96, 0x56, 0xd6, 0x36, 0xb6, 0x76, 0xf6, 
-	0x0e, 0x8e, 0x4e, 0xce, 0x2e, 0xae, 0x6e, 0xee, 0x1e, 0x9e, 0x5e, 0xde, 0x3e, 0xbe, 0x7e, 0xfe, 
-	0x01, 0x81, 0x41, 0xc1, 0x21, 0xa1, 0x61, 0xe1, 0x11, 0x91, 0x51, 0xd1, 0x31, 0xb1, 0x71, 0xf1, 
-	0x09, 0x89, 0x49, 0xc9, 0x29, 0xa9, 0x69, 0xe9, 0x19, 0x99, 0x59, 0xd9, 0x39, 0xb9, 0x79, 0xf9, 
-	0x05, 0x85, 0x45, 0xc5, 0x25, 0xa5, 0x65, 0xe5, 0x15, 0x95, 0x55, 0xd5, 0x35, 0xb5, 0x75, 0xf5, 
-	0x0d, 0x8d, 0x4d, 0xcd, 0x2d, 0xad, 0x6d, 0xed, 0x1d, 0x9d, 0x5d, 0xdd, 0x3d, 0xbd, 0x7d, 0xfd, 
-	0x03, 0x83, 0x43, 0xc3, 0x23, 0xa3, 0x63, 0xe3, 0x13, 0x93, 0x53, 0xd3, 0x33, 0xb3, 0x73, 0xf3, 
-	0x0b, 0x8b, 0x4b, 0xcb, 0x2b, 0xab, 0x6b, 0xeb, 0x1b, 0x9b, 0x5b, 0xdb, 0x3b, 0xbb, 0x7b, 0xfb, 
-	0x07, 0x87, 0x47, 0xc7, 0x27, 0xa7, 0x67, 0xe7, 0x17, 0x97, 0x57, 0xd7, 0x37, 0xb7, 0x77, 0xf7, 
-	0x0f, 0x8f, 0x4f, 0xcf, 0x2f, 0xaf, 0x6f, 0xef, 0x1f, 0x9f, 0x5f, 0xdf, 0x3f, 0xbf, 0x7f, 0xff, 
-};
+	spiex_flush();
+	pio_sm_set_enabled(XBOX_SPI_PIO, XBOX_SPI_SM, false);
+	pio_remove_program(XBOX_SPI_PIO, &xbox_spi_program, program_offset);
+	program_offset = -1;
+
+	// Se sueltan las líneas; SS vuelve a GPIO en alto, como al arrancar.
+	gpio_init(SPI_SS_N);
+	gpio_put(SPI_SS_N, 1);
+	gpio_set_dir(SPI_SS_N, GPIO_OUT);
+	gpio_init(SPI_CLK);
+	gpio_init(SPI_MOSI);
+	gpio_init(SPI_MISO);
+}
 
 uint32_t spiex_read_reg(uint8_t reg)
 {
 	xbox_stop_smc();
-	uint8_t txbuf[] = {(reg << 2) | 1, 0xFF, 0x00, 0x00, 0x00, 0x00};
-	uint8_t rxbuf[sizeof(txbuf)];
-
-	for (int i = 0; i < sizeof(txbuf); i++)
-		txbuf[i] = lsb2msb[txbuf[i]];
-
-	gpio_put(SPI_SS_N, 0);
-
-	spi_write_read_blocking(spi0, txbuf, rxbuf, sizeof(txbuf));
-
-	gpio_put(SPI_SS_N, 1);
-
-	for (int i = 0; i < sizeof(rxbuf); i++)
-		rxbuf[i] = lsb2msb[rxbuf[i]];
-
-	return *(uint32_t *)&rxbuf[2];
+	pio_sm_put_blocking(XBOX_SPI_PIO, XBOX_SPI_SM, 0);
+	pio_sm_put_blocking(XBOX_SPI_PIO, XBOX_SPI_SM, (reg << 2) | 1);
+	return pio_sm_get_blocking(XBOX_SPI_PIO, XBOX_SPI_SM);
 }
 
 void spiex_write_reg(uint8_t reg, uint32_t val)
 {
 	xbox_stop_smc();
-	uint8_t txbuf[] = {(reg << 2) | 2, 0x00, 0x00, 0x00, 0x00};
+	pio_sm_put_blocking(XBOX_SPI_PIO, XBOX_SPI_SM, 1);
+	pio_sm_put_blocking(XBOX_SPI_PIO, XBOX_SPI_SM, (reg << 2) | 2);
+	pio_sm_put_blocking(XBOX_SPI_PIO, XBOX_SPI_SM, val);
+}
 
-	*(uint32_t *)&txbuf[1] = val;
-
-	for (int i = 0; i < sizeof(txbuf); i++)
-		txbuf[i] = lsb2msb[txbuf[i]];
-
-	gpio_put(SPI_SS_N, 0);
-
-	spi_write_blocking(spi0, txbuf, sizeof(txbuf));
-
-	gpio_put(SPI_SS_N, 1);
+void spiex_bulk(const uint32_t *tx, uint32_t tx_words, uint32_t *rx, uint32_t rx_words)
+{
+	xbox_stop_smc();
+	if (rx)
+		dma_channel_transfer_to_buffer_now(rx_channel, rx, rx_words);
+	dma_channel_transfer_from_buffer_now(tx_channel, tx, tx_words);
+	dma_channel_wait_for_finish_blocking(rx ? rx_channel : tx_channel);
 }

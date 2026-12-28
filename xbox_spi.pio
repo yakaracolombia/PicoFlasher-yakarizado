@@ -1,0 +1,104 @@
+// Tomado de hax360/PicoFlasher (src/xbox_spi.pio), de Mate Kukri.
+// SPDX-License-Identifier: GPL-2.0-only
+
+/*
+ * Xbox 360 SPI debug interface.
+ *
+ * Side-set drives SS_N (bit 0) and CLK (bit 1). Commands are 32 bit words,
+ * LSB first, a read or write selector followed by the header:
+ *   Read:  [0] [reg << 2 | 1]       -> 1 RX word
+ *   Write: [1] [reg << 2 | 2] [val]
+ *
+ * Each SPI bit takes 6 PIO cycles, 3 low and 3 high.
+ */
+
+.program xbox_spi
+.side_set 2
+
+.wrap_target
+get_cmd:
+    pull block            side 0x1      ; Get command (0 - read, 1 - write)
+    mov x, osr            side 0x1
+    out null, 32          side 0x1      ; Discard OSR
+
+    jmp !x cmd_read       side 0x1
+
+    ; +=======+
+    ; | Write |
+    ; +=======+
+cmd_write:
+
+    ; Header (8 clocks)
+    out pins, 1           side 0x0 [2]
+    set y, 6              side 0x2 [2]  ; 8 clocks - 2
+write_hdr:
+    out pins, 1           side 0x0 [2]
+    jmp y-- write_hdr     side 0x2 [2]
+
+    ; Discard rest of 32 bit word
+    out null, 24          side 0x2
+
+    ; Data (32 clocks)
+    out pins, 1           side 0x0 [2]
+    set y, 30             side 0x2 [2]  ; 32 clocks - 2
+write_data:
+    out pins, 1           side 0x0 [2]
+    jmp y-- write_data    side 0x2 [2]
+
+    nop                   side 0x2 [2]
+
+    jmp get_cmd           side 0x0 [2]
+
+    ; +======+
+    ; | Read |
+    ; +======+
+cmd_read:
+
+    ; Header + wait (16 clocks)
+    out pins, 1           side 0x0 [2]
+    set y, 14             side 0x2 [2] ; 16 clocks - 2
+read_hdr:
+    out pins, 1           side 0x0 [2]
+    jmp y-- read_hdr      side 0x2 [2]
+
+    ; Discard rest of 32 bit word
+    out null, 16          side 0x0
+
+    ; Data (32 clocks), sampled at the end of each CLK high phase
+    set y, 31             side 0x0 [1]  ; 32 clocks - 1
+read_data:
+    nop                   side 0x2 [1]
+    in pins, 1            side 0x2
+    jmp y-- read_data     side 0x0 [2]
+    nop                   side 0x0 [2]
+
+.wrap
+
+% c-sdk {
+#include "hardware/gpio.h"
+static inline void xbox_spi_init(PIO pio, uint sm, uint prog_offs, float clkdiv, uint ss, uint clk, uint mosi, uint miso)
+{
+    assert(clk == ss + 1);
+    pio_sm_config c = xbox_spi_program_get_default_config(prog_offs);
+    sm_config_set_out_pins(&c, mosi, 1);
+    sm_config_set_in_pins(&c, miso);
+    sm_config_set_sideset_pins(&c, ss); // clk is ss + 1
+    sm_config_set_out_shift(&c, true, true, 32); // autopull
+    sm_config_set_in_shift(&c, true, true, 32); // autopush
+    sm_config_set_clkdiv(&c, clkdiv);
+
+    pio_sm_set_pins_with_mask(pio, sm, (1u << ss), (1u << ss) | (1u << clk) | (1u << mosi));
+    pio_sm_set_pindirs_with_mask(pio, sm,  (1u << ss) | (1u << clk) | (1u << mosi),
+        (1u << ss) | (1u << clk) | (1u << mosi) | (1u << miso));
+
+    pio_gpio_init(pio, mosi);
+    pio_gpio_init(pio, miso);
+    gpio_pull_up(miso);
+    pio_gpio_init(pio, ss);
+    pio_gpio_init(pio, clk);
+    hw_set_bits(&pio->input_sync_bypass, 1u << miso);
+
+    pio_sm_init(pio, sm, prog_offs, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}

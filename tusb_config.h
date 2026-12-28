@@ -94,7 +94,9 @@ extern "C"
 #define CFG_TUD_CDC_TX_BUFSIZE 1024 * 8
 
 // CDC Endpoint transfer buffer size, more is faster
-#define CFG_TUD_CDC_EP_BUFSIZE 1024 * 8
+// Con 8 KB (igual que la FIFO) no se volvía a recibir mientras quedara media orden sin leer, y la app
+// ahora encadena varias.
+#define CFG_TUD_CDC_EP_BUFSIZE 1024
 
 #ifdef __cplusplus
 }

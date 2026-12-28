@@ -22,7 +22,7 @@ pio_spi_inst_t nuvoton_spi;
 
 void nuvoton_spi_init()
 {
-	pio_spi_init(&nuvoton_spi, pio1, 0, 1.f, 8, SPI_MSB_FIRST, true, true, NUVOTON_SPI_SS_N, NUVOTON_SPI_MOSI, NUVOTON_SPI_MISO);
+	pio_spi_init(&nuvoton_spi, pio0, 1, 1.f, 8, SPI_MSB_FIRST, true, true, NUVOTON_SPI_SS_N, NUVOTON_SPI_MOSI, NUVOTON_SPI_MISO);
 }
 
 void nuvoton_spi_deinit()

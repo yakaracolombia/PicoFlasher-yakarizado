@@ -33,4 +33,13 @@
 #define SMC_CPU_RST 7
 #define SMC_POST_0 8
 
+// Reservados para funciones de hax360 aún sin implementar. Todos en los bordes de la RP2040-Zero.
+// El ISD se queda donde estaba (GP15 y GP26-GP29). GP9-GP13 eran del bus de códigos POST
+// (GP8-GP15), que deja de poder usarse cuando estas funciones se activen.
+#define SMC_DBG_UART_RX 9  // UART1: solo recibir (GP8 sigue siendo la CPU key)
+#define SMBUS_SDA 10       // I2C1
+#define SMBUS_SCL 11       // I2C1
+#define KER_DBG_UART_TX 12 // UART0
+#define KER_DBG_UART_RX 13 // UART0
+
 #endif

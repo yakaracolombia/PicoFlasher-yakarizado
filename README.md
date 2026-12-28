@@ -44,3 +44,31 @@ mientras está activo no se leen códigos POST; `STOP_XELL_UART` (0x91) vuelve a
 GP8 no tiene función de hardware UART1 RX (solo TX), así que la lectura usa un UART por software
 con PIO (`uart_rx.pio`), igual que el proyecto ESP32-S3 de la suite usa su propio UART1 por
 hardware en otro pin para lo mismo. El parser de CPU key/LDV (`xell.c`) es el mismo, portado a C.
+
+## v5.0: protocolo v4
+
+El firmware responde `4` a `GET_VERSION`:
+
+- `WRITE_FLASH` y `EMMC_WRITE` devuelven el resultado real de la escritura (antes siempre 0).
+- `ERASE_FLASH` (0x05) borra un bloque.
+- `SET_SMC_WORKAROUND` (0x20, sin efecto), `STOP_SMC` (0x21) y `START_SMC` (0x22). Se siguen aceptando 0xC0 y 0xC1.
+- Abrir el puerto a 1200 baudios reinicia en modo BOOTSEL.
+
+El manejo del reset del SMC, la lectura descartada tras pararlo y la numeración del protocolo v4 se
+toman de [hax360/PicoFlasher](https://codeberg.org/hax360/PicoFlasher), de Mate Kukri (GPL-2.0).
+
+El SPI con la consola va por PIO y DMA a 25 MHz (`spiex.c`, `xbox_spi.pio`), también a partir del
+código de hax360. El ISD pasa a `pio0`.
+
+### Pines reservados (todavía sin función)
+
+| RP2040-Zero | Xbox |
+| --- | --- |
+| GP9 | SMC_DBG_TXD (solo recibir) |
+| GP10 | SMB_DATA |
+| GP11 | SMB_CLK |
+| GP12 | KER_DBG_RXD |
+| GP13 | KER_DBG_TXD |
+
+El ISD sigue en GP15 y GP26-GP29. GP14 queda libre. Cuando estas funciones se activen, el lector de
+códigos POST (GP8-GP15) dejará de estar disponible.

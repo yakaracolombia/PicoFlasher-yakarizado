@@ -46,6 +46,7 @@
 #define QUEUE_CMD_INIT_EMMC 8
 #define QUEUE_CMD_START_SMC 9
 #define QUEUE_CMD_STOP_SMC 10
+#define QUEUE_CMD_ERASE_NAND 11
 
 void core1_stop_smc(void);
 void core1_start_smc(void);
@@ -73,6 +74,14 @@ void tud_suspend_cb(bool remote_wakeup_en)
 	core1_start_smc();
 }
 
+// Abrir el puerto a 1200 baudios reinicia en modo USB (BOOTSEL) para flashear sin tocar el botón.
+void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding)
+{
+	(void)itf;
+	if (coding->bit_rate == 1200)
+		reset_usb_boot(0, 0);
+}
+
 // Invoked when usb bus is resumed
 void tud_resume_cb(void)
 {
@@ -95,6 +104,13 @@ queue_t usb_queue;
 #define READ_FLASH 0x02
 #define WRITE_FLASH 0x03
 #define READ_FLASH_STREAM 0x04
+#define ERASE_FLASH 0x05
+
+// Protocolo v4 (el de hax360/PicoFlasher): la app controla el SMC a mano. SET_SMC_WORKAROUND se
+// acepta sin hacer nada: aquí el SMC se para solo en el primer acceso SPI, como siempre.
+#define SET_SMC_WORKAROUND 0x20
+#define STOP_SMC_V4 0x21
+#define START_SMC_V4 0x22
 
 #define GET_POST 0x80
 
@@ -104,7 +120,9 @@ queue_t usb_queue;
 // 4 bytes "YKZD" + 1 byte de versión de este set de funciones (hoy 1): así la app distingue este
 // fork (con CPU key por UART) de un PicoFlasher normal, en vez de deducirlo de un timeout.
 #define GET_CAPABILITIES 0x93
-#define YAKARIZADO_FEATURES_VERSION 1
+// Versión del release de GitHub, mayor*16+menor (0x50 = v5.0): la app la muestra y la compara con la
+// publicada. Subirla junto con cada release. El 1 es el v1.0.
+#define YAKARIZADO_FEATURES_VERSION 0x50
 
 #define EMMC_DETECT 0x50
 #define EMMC_INIT 0x51
@@ -178,6 +196,7 @@ void stream()
 				while (stream_offset_rcvd < stream_offset_sent)
 				{
 					queue_remove_blocking(&usb_queue, &entry);
+					++stream_offset_rcvd;  // sin esto el bucle no acababa nunca
 				}
 			}
 		}
@@ -223,250 +242,268 @@ void tud_cdc_rx_cb(uint8_t itf)
 {
 	(void)itf;
 
-	uint32_t avilable_data = tud_cdc_available();
-
-	uint32_t needed_data = sizeof(struct cmd);
+	// Pueden llegar varias órdenes juntas (la app manda SET_SMC_WORKAROUND y STOP_SMC seguidas):
+	// se atienden todas las que estén completas.
+	for (;;)
 	{
-		uint8_t cmd;
-		tud_cdc_peek(&cmd);
-		if (cmd == WRITE_FLASH)
-			needed_data += 0x210;
-		if (cmd == ISD1200_WRITE_FLASH)
-			needed_data += 16;
-	}
+		uint32_t avilable_data = tud_cdc_available();
 
-	if (avilable_data >= needed_data)
-	{
-		struct cmd cmd;
+		uint32_t needed_data = sizeof(struct cmd);
+		{
+			uint8_t cmd = 0;
+			tud_cdc_peek(&cmd);
+			if (cmd == WRITE_FLASH)
+				needed_data += 0x210;
+			if (cmd == EMMC_WRITE)
+				needed_data += 0x200;
+			if (cmd == ISD1200_WRITE_FLASH)
+				needed_data += 16;
+		}
 
-		uint32_t count = tud_cdc_read(&cmd, sizeof(cmd));
-		if (count != sizeof(cmd))
-			return;
+		if (avilable_data < needed_data)
+			break;
 
-		if (cmd.cmd == GET_VERSION)
 		{
-			uint32_t ver = 3;
-			tud_cdc_write(&ver, 4);
-		}
-		else if (cmd.cmd == START_SMC)
-		{
-			core1_start_smc();
-		}
-		else if (cmd.cmd == STOP_SMC)
-		{
-			core1_stop_smc();
-		}
-		else if (cmd.cmd == GET_FLASH_CONFIG)
-		{
-			uint32_t fc = core1_get_config();
-			tud_cdc_write(&fc, 4);
-		}
-		else if (cmd.cmd == READ_FLASH)
-		{
-			queue_entry_t entry;
-			entry.offset = cmd.lba;
-			entry.cmd = QUEUE_CMD_READ_NAND;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(&entry.status, 4);
-			if (entry.status == 0)
-				tud_cdc_write(entry.data, 0x210);
-		}
-		else if (cmd.cmd == WRITE_FLASH)
-		{
-			queue_entry_t entry;
-			entry.offset = cmd.lba;
-			tud_cdc_read(entry.data, 0x210);
-			entry.cmd = QUEUE_CMD_WRITE_NAND;
-			queue_add_blocking(&xbox_queue, &entry);
-			uint32_t ret = 0;	// TODO: add errors processing
-			tud_cdc_write(&ret, 4);
-		}
-		else if (cmd.cmd == READ_FLASH_STREAM)
-		{
-			stream_emmc = false;
-			do_stream = true;
-			stream_offset_sent = 0;
-			stream_offset_rcvd = 0;
-			stream_end = cmd.lba;
-		}
-		else if (cmd.cmd == GET_POST)
-		{
-			uint8_t len = post_put - post_get;
-			tud_cdc_write(&len, 1);
-			if (len != 0)
-			{
-				if (post_get < post_put)
-				{
-					tud_cdc_write(post_buf + post_get, post_put - post_get);
-				} else
-				{
-					tud_cdc_write(post_buf + post_get, sizeof(post_buf) - post_get);
-					tud_cdc_write(post_buf, post_put);
-				}
-				post_get = post_put = 0;
-			}
-		}
-		else if (cmd.cmd == START_XELL_UART)
-		{
-			xell_uart_start();
-		}
-		else if (cmd.cmd == STOP_XELL_UART)
-		{
-			xell_uart_stop();
-		}
-		else if (cmd.cmd == GET_CPU_KEY)
-		{
-			uint8_t ready = xell_complete(&xell_info) ? 1 : 0;
-			tud_cdc_write(&ready, 1);
-			if (ready)
-			{
-				uint8_t key[16];
-				for (int i = 0; i < 16; i++)
-				{
-					char hi = xell_info.key[i * 2], lo = xell_info.key[i * 2 + 1];
-					key[i] = (uint8_t)(((hi <= '9' ? hi - '0' : hi - 'A' + 10) << 4)
-							  | (lo <= '9' ? lo - '0' : lo - 'A' + 10));
-				}
-				tud_cdc_write(key, 16);
-				uint8_t ldv = (uint8_t)xell_ldv(&xell_info);
-				tud_cdc_write(&ldv, 1);
-			}
-		}
-		else if (cmd.cmd == GET_CAPABILITIES)
-		{
-			uint8_t reply[5] = {'Y', 'K', 'Z', 'D', YAKARIZADO_FEATURES_VERSION};
-			tud_cdc_write(reply, sizeof(reply));
-		}
-		if (cmd.cmd == ISD1200_INIT)
-		{
-			uint8_t ret = isd1200_init() ? 0 : 1;
-			tud_cdc_write(&ret, 1);
-		}
-		if (cmd.cmd == ISD1200_DEINIT)
-		{
-			isd1200_deinit();
-			uint8_t ret = 0;
-			tud_cdc_write(&ret, 1);
-		}
-		else if (cmd.cmd == ISD1200_READ_ID)
-		{
-			uint8_t dev_id = isd1200_read_id();
-			tud_cdc_write(&dev_id, 1);
-		}
-		else if (cmd.cmd == ISD1200_READ_FLASH)
-		{
-			uint8_t buffer[512];
-			isd1200_flash_read(cmd.lba, buffer);
-			tud_cdc_write(buffer, sizeof(buffer));
-		}
-		if (cmd.cmd == ISD1200_ERASE_FLASH)
-		{
-			isd1200_chip_erase();
-			uint8_t ret = 0;
-			tud_cdc_write(&ret, 1);
-		}
-		else if (cmd.cmd == ISD1200_WRITE_FLASH)
-		{
-			uint8_t buffer[16];
-			uint32_t count = tud_cdc_read(&buffer, sizeof(buffer));
-			if (count != sizeof(buffer))
+			struct cmd cmd;
+
+			uint32_t count = tud_cdc_read(&cmd, sizeof(cmd));
+			if (count != sizeof(cmd))
 				return;
-			isd1200_flash_write(cmd.lba, buffer);
-			uint32_t ret = 0;
-			tud_cdc_write(&ret, 4);
-		}
-		else if (cmd.cmd == ISD1200_PLAY_VOICE)
-		{
-			isd1200_play_vp(cmd.lba);
-			uint8_t ret = 0;
-			tud_cdc_write(&ret, 1);
-		}
-		else if (cmd.cmd == ISD1200_EXEC_MACRO)
-		{
-			isd1200_exe_vm(cmd.lba);
-			uint8_t ret = 0;
-			tud_cdc_write(&ret, 1);
-		}
-		if (cmd.cmd == ISD1200_RESET)
-		{
-			isd1200_reset();
-			uint8_t ret = 0;
-			tud_cdc_write(&ret, 1);
-		}
-		else if (cmd.cmd == REBOOT_TO_BOOTLOADER)
-		{
-			reset_usb_boot(0, 0);
-		}
-		else if (cmd.cmd == EMMC_DETECT)
-		{
-			uint32_t fc = core1_get_config();
-			int emmc_detect_result = (fc & 0xF0000000) == 0xC0000000;
-			tud_cdc_write(&emmc_detect_result, 1);
-		}
-		else if (cmd.cmd == EMMC_INIT)
-		{
-			queue_entry_t entry;
-			entry.cmd = QUEUE_CMD_INIT_EMMC;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(&entry.status, 4);
-		}
-		else if (cmd.cmd == EMMC_GET_CID)
-		{
-			queue_entry_t entry;
-			entry.cmd = QUEUE_CMD_READ_CID;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(entry.data, 16);
-		}
-		else if (cmd.cmd == EMMC_GET_CSD)
-		{
-			queue_entry_t entry;
-			entry.cmd = QUEUE_CMD_READ_CSD;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(entry.data, 16);
-		}
-		else if (cmd.cmd == EMMC_GET_EXT_CSD)
-		{
-			queue_entry_t entry;
-			entry.cmd = QUEUE_CMD_READ_EXT_CSD;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(entry.data, 0x200);
-		}
-		else if (cmd.cmd == EMMC_READ)
-		{
-			queue_entry_t entry;
-			entry.offset = cmd.lba;
-			entry.cmd = QUEUE_CMD_READ_EMMC;
-			queue_add_blocking(&xbox_queue, &entry);
-			queue_remove_blocking(&usb_queue, &entry);
-			tud_cdc_write(&entry.status, 4);
-			if (entry.status == 0)
-				tud_cdc_write(entry.data, 0x200);
-		}
-		else if (cmd.cmd == EMMC_READ_STREAM)
-		{
-			stream_emmc = true;
-			do_stream = true;
-			stream_offset_sent = 0;
-			stream_offset_rcvd = 0;
-			stream_end = cmd.lba;
-		}
-		else if (cmd.cmd == EMMC_WRITE)
-		{
-			queue_entry_t entry;
-			entry.offset = cmd.lba;
-			tud_cdc_read(entry.data, 0x200);
-			entry.cmd = QUEUE_CMD_WRITE_EMMC;
-			queue_add_blocking(&xbox_queue, &entry);
-			uint32_t ret = 0;	// TODO: add errors processing
-			tud_cdc_write(&ret, 4);
-		}
 
-		tud_cdc_write_flush();
+			if (cmd.cmd == GET_VERSION)
+			{
+				uint32_t ver = 4;
+				tud_cdc_write(&ver, 4);
+			}
+			else if (cmd.cmd == START_SMC || cmd.cmd == START_SMC_V4)
+			{
+				core1_start_smc();
+			}
+			else if (cmd.cmd == STOP_SMC || cmd.cmd == STOP_SMC_V4)
+			{
+				core1_stop_smc();
+			}
+			else if (cmd.cmd == GET_FLASH_CONFIG)
+			{
+				uint32_t fc = core1_get_config();
+				tud_cdc_write(&fc, 4);
+			}
+			else if (cmd.cmd == READ_FLASH)
+			{
+				queue_entry_t entry;
+				entry.offset = cmd.lba;
+				entry.cmd = QUEUE_CMD_READ_NAND;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+				if (entry.status == 0)
+					tud_cdc_write(entry.data, 0x210);
+			}
+			else if (cmd.cmd == WRITE_FLASH)
+			{
+				queue_entry_t entry;
+				entry.offset = cmd.lba;
+				tud_cdc_read(entry.data, 0x210);
+				entry.cmd = QUEUE_CMD_WRITE_NAND;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+			}
+			else if (cmd.cmd == ERASE_FLASH)
+			{
+				queue_entry_t entry;
+				entry.offset = cmd.lba;
+				entry.cmd = QUEUE_CMD_ERASE_NAND;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+			}
+			else if (cmd.cmd == READ_FLASH_STREAM)
+			{
+				stream_emmc = false;
+				do_stream = true;
+				stream_offset_sent = 0;
+				stream_offset_rcvd = 0;
+				stream_end = cmd.lba;
+			}
+			else if (cmd.cmd == GET_POST)
+			{
+				uint8_t len = post_put - post_get;
+				tud_cdc_write(&len, 1);
+				if (len != 0)
+				{
+					if (post_get < post_put)
+					{
+						tud_cdc_write(post_buf + post_get, post_put - post_get);
+					} else
+					{
+						tud_cdc_write(post_buf + post_get, sizeof(post_buf) - post_get);
+						tud_cdc_write(post_buf, post_put);
+					}
+					post_get = post_put = 0;
+				}
+			}
+			else if (cmd.cmd == START_XELL_UART)
+			{
+				xell_uart_start();
+			}
+			else if (cmd.cmd == STOP_XELL_UART)
+			{
+				xell_uart_stop();
+			}
+			else if (cmd.cmd == GET_CPU_KEY)
+			{
+				uint8_t ready = xell_complete(&xell_info) ? 1 : 0;
+				tud_cdc_write(&ready, 1);
+				if (ready)
+				{
+					uint8_t key[16];
+					for (int i = 0; i < 16; i++)
+					{
+						char hi = xell_info.key[i * 2], lo = xell_info.key[i * 2 + 1];
+						key[i] = (uint8_t)(((hi <= '9' ? hi - '0' : hi - 'A' + 10) << 4)
+								  | (lo <= '9' ? lo - '0' : lo - 'A' + 10));
+					}
+					tud_cdc_write(key, 16);
+					uint8_t ldv = (uint8_t)xell_ldv(&xell_info);
+					tud_cdc_write(&ldv, 1);
+				}
+			}
+			else if (cmd.cmd == GET_CAPABILITIES)
+			{
+				uint8_t reply[5] = {'Y', 'K', 'Z', 'D', YAKARIZADO_FEATURES_VERSION};
+				tud_cdc_write(reply, sizeof(reply));
+			}
+			if (cmd.cmd == ISD1200_INIT)
+			{
+				uint8_t ret = isd1200_init() ? 0 : 1;
+				tud_cdc_write(&ret, 1);
+			}
+			if (cmd.cmd == ISD1200_DEINIT)
+			{
+				isd1200_deinit();
+				uint8_t ret = 0;
+				tud_cdc_write(&ret, 1);
+			}
+			else if (cmd.cmd == ISD1200_READ_ID)
+			{
+				uint8_t dev_id = isd1200_read_id();
+				tud_cdc_write(&dev_id, 1);
+			}
+			else if (cmd.cmd == ISD1200_READ_FLASH)
+			{
+				uint8_t buffer[512];
+				isd1200_flash_read(cmd.lba, buffer);
+				tud_cdc_write(buffer, sizeof(buffer));
+			}
+			if (cmd.cmd == ISD1200_ERASE_FLASH)
+			{
+				isd1200_chip_erase();
+				uint8_t ret = 0;
+				tud_cdc_write(&ret, 1);
+			}
+			else if (cmd.cmd == ISD1200_WRITE_FLASH)
+			{
+				uint8_t buffer[16];
+				uint32_t count = tud_cdc_read(&buffer, sizeof(buffer));
+				if (count != sizeof(buffer))
+					return;
+				isd1200_flash_write(cmd.lba, buffer);
+				uint32_t ret = 0;
+				tud_cdc_write(&ret, 4);
+			}
+			else if (cmd.cmd == ISD1200_PLAY_VOICE)
+			{
+				isd1200_play_vp(cmd.lba);
+				uint8_t ret = 0;
+				tud_cdc_write(&ret, 1);
+			}
+			else if (cmd.cmd == ISD1200_EXEC_MACRO)
+			{
+				isd1200_exe_vm(cmd.lba);
+				uint8_t ret = 0;
+				tud_cdc_write(&ret, 1);
+			}
+			if (cmd.cmd == ISD1200_RESET)
+			{
+				isd1200_reset();
+				uint8_t ret = 0;
+				tud_cdc_write(&ret, 1);
+			}
+			else if (cmd.cmd == REBOOT_TO_BOOTLOADER)
+			{
+				reset_usb_boot(0, 0);
+			}
+			else if (cmd.cmd == EMMC_DETECT)
+			{
+				uint32_t fc = core1_get_config();
+				int emmc_detect_result = (fc & 0xF0000000) == 0xC0000000;
+				tud_cdc_write(&emmc_detect_result, 1);
+			}
+			else if (cmd.cmd == EMMC_INIT)
+			{
+				queue_entry_t entry;
+				entry.cmd = QUEUE_CMD_INIT_EMMC;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+			}
+			else if (cmd.cmd == EMMC_GET_CID)
+			{
+				queue_entry_t entry;
+				entry.cmd = QUEUE_CMD_READ_CID;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(entry.data, 16);
+			}
+			else if (cmd.cmd == EMMC_GET_CSD)
+			{
+				queue_entry_t entry;
+				entry.cmd = QUEUE_CMD_READ_CSD;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(entry.data, 16);
+			}
+			else if (cmd.cmd == EMMC_GET_EXT_CSD)
+			{
+				queue_entry_t entry;
+				entry.cmd = QUEUE_CMD_READ_EXT_CSD;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(entry.data, 0x200);
+			}
+			else if (cmd.cmd == EMMC_READ)
+			{
+				queue_entry_t entry;
+				entry.offset = cmd.lba;
+				entry.cmd = QUEUE_CMD_READ_EMMC;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+				if (entry.status == 0)
+					tud_cdc_write(entry.data, 0x200);
+			}
+			else if (cmd.cmd == EMMC_READ_STREAM)
+			{
+				stream_emmc = true;
+				do_stream = true;
+				stream_offset_sent = 0;
+				stream_offset_rcvd = 0;
+				stream_end = cmd.lba;
+			}
+			else if (cmd.cmd == EMMC_WRITE)
+			{
+				queue_entry_t entry;
+				entry.offset = cmd.lba;
+				tud_cdc_read(entry.data, 0x200);
+				entry.cmd = QUEUE_CMD_WRITE_EMMC;
+				queue_add_blocking(&xbox_queue, &entry);
+				queue_remove_blocking(&usb_queue, &entry);
+				tud_cdc_write(&entry.status, 4);
+			}
+
+			tud_cdc_write_flush();
+		}
 	}
 }
 
@@ -515,11 +552,15 @@ void main_core1(void)
 		} else if (entry.cmd == QUEUE_CMD_WRITE_NAND)
 		{
 			entry.status = xbox_nand_write_block(entry.offset, entry.data, entry.data + 0x200);
-			//queue_add_blocking(&usb_queue, &entry); 	// TODO: add errors processing
+			queue_add_blocking(&usb_queue, &entry);
+		} else if (entry.cmd == QUEUE_CMD_ERASE_NAND)
+		{
+			entry.status = xbox_nand_erase_block(entry.offset);
+			queue_add_blocking(&usb_queue, &entry);
 		} else if (entry.cmd == QUEUE_CMD_WRITE_EMMC)
 		{
 			entry.status = xbox_emmc_write_block(entry.offset, entry.data);
-			//queue_add_blocking(&usb_queue, &entry); 	// TODO: add errors processing
+			queue_add_blocking(&usb_queue, &entry);
 		} else if (entry.cmd == QUEUE_CMD_INIT_EMMC)
 		{
 			entry.status = xbox_emmc_init(entry.offset, entry.data);
@@ -553,9 +594,12 @@ void main_core1(void)
 	}
 }
 
+static int post_offset, uart_offset;  // para quitar de pio0 solo el programa propio
+
 int post_init()
 {
 	int offset = pio_add_program(pio0, &poster_program);
+	post_offset = offset;
 
     pio_sm_config c = poster_program_get_default_config(offset);
     sm_config_set_in_pins(&c, SMC_POST_0);
@@ -587,9 +631,10 @@ void xell_uart_start(void)
 	xell_line_len = 0;
 
 	pio_sm_set_enabled(pio0, 0, false);  // el lector de POST codes usa el mismo pin y el mismo SM
-	pio_clear_instruction_memory(pio0);
+	pio_remove_program(pio0, &poster_program, post_offset);
 
 	int offset = pio_add_program(pio0, &uart_rx_program);
+	uart_offset = offset;
 	pio_sm_config c = uart_rx_program_get_default_config(offset);
 	sm_config_set_in_pins(&c, SMC_POST_0);
 	sm_config_set_jmp_pin(&c, SMC_POST_0);
@@ -611,7 +656,7 @@ void xell_uart_stop(void)
 {
 	if (!xell_listening) return;
 	pio_sm_set_enabled(pio0, 0, false);
-	pio_clear_instruction_memory(pio0);
+	pio_remove_program(pio0, &uart_rx_program, uart_offset);
 	xell_listening = false;
 	post_init();  // vuelve a dejar el mismo SM leyendo códigos POST, como al arrancar
 }
@@ -640,7 +685,7 @@ void xell_uart_poll(void)
 int main(void)
 {
 	vreg_set_voltage(VREG_VOLTAGE_1_15);
-	set_sys_clock_khz(166000, true);
+	set_sys_clock_khz(150000, true);  // SPI a 25 MHz (spiex.c)
 
 	uint32_t freq = clock_get_hz(clk_sys);
 	clock_configure(clk_peri, 0, CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS, freq, freq);

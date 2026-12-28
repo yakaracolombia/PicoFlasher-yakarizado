@@ -20,6 +20,12 @@
 #include "spiex.h"
 #include "pio_spi.h"
 
+#define NAND_PAGE_WORDS 132 // 512 de datos + 16 de spare
+#define EMMC_PAGE_WORDS 128
+
+static uint32_t page_words[NAND_PAGE_WORDS];
+static uint32_t page_cmds[NAND_PAGE_WORDS * 6]; // como mucho dos escrituras por palabra
+
 bool is_selected = false;
 bool is_block_set = false;
 
@@ -28,16 +34,31 @@ bool is_smc_running = true;
 void xbox_init()
 {
 	gpio_init(SMC_DBG_EN);
-	gpio_put(SMC_DBG_EN, 1);
+	gpio_put(SMC_DBG_EN, 0);
 	gpio_set_dir(SMC_DBG_EN, GPIO_OUT);
 
+	// Entrada y sin pulls: fuera del pulso de reset la consola maneja esta línea.
 	gpio_init(SMC_RST_XDK_N);
-	gpio_put(SMC_RST_XDK_N, 1);
-	gpio_set_dir(SMC_RST_XDK_N, GPIO_OUT);
+	gpio_disable_pulls(SMC_RST_XDK_N);
 
 	gpio_init(SPI_SS_N);
 	gpio_put(SPI_SS_N, 1);
 	gpio_set_dir(SPI_SS_N, GPIO_OUT);
+}
+
+// El reset del SMC solo se maneja mientras dura el pulso; al soltarlo vuelve a ser entrada.
+static void smc_reset(bool active)
+{
+	if (active)
+	{
+		gpio_put(SMC_RST_XDK_N, 0);
+		gpio_set_dir(SMC_RST_XDK_N, GPIO_OUT);
+	}
+	else
+	{
+		gpio_put(SMC_RST_XDK_N, 1);
+		gpio_set_dir(SMC_RST_XDK_N, GPIO_IN);
+	}
 }
 
 void xbox_start_smc()
@@ -50,11 +71,11 @@ void xbox_start_smc()
 	spiex_deinit();
 
 	gpio_put(SMC_DBG_EN, 0);
-	gpio_put(SMC_RST_XDK_N, 0);
+	smc_reset(true);
 
 	sleep_ms(50);
 
-	gpio_put(SMC_RST_XDK_N, 1);
+	smc_reset(false);
 	is_smc_running = true;
 }
 
@@ -69,12 +90,12 @@ void xbox_stop_smc()
 	sleep_ms(50);
 
 	gpio_put(SPI_SS_N, 0);
-	gpio_put(SMC_RST_XDK_N, 0);
+	smc_reset(true);
 
 	sleep_ms(50);
 
 	gpio_put(SMC_DBG_EN, 1);
-	gpio_put(SMC_RST_XDK_N, 1);
+	smc_reset(false);
 
 	sleep_ms(50);
 
@@ -89,6 +110,10 @@ void xbox_stop_smc()
 	is_selected = false;
 	is_block_set = false;
 	is_smc_running = false;
+
+	// En consolas eMMC un flanco suelto de CLK desfasa la primera trama: se descarta una lectura.
+	// Va después de is_smc_running = false, porque spiex_read_reg() vuelve a llamar aquí.
+	spiex_read_reg(0);
 }
 
 uint32_t xbox_get_flash_config()
@@ -133,7 +158,7 @@ int xbox_nand_read_block(uint32_t lba, uint8_t *buffer, uint8_t *spare)
 
 	spiex_write_reg(0x08, 0x03);
 
-	if (xbox_nand_wait_ready(0x1000))
+	if (xbox_nand_wait_ready(0x8000))
 	{
 		uint16_t status = xbox_nand_get_status();
 		if (status && !(status & 0x5C)) /* do not stop at bad block / ecc error */
@@ -142,23 +167,15 @@ int xbox_nand_read_block(uint32_t lba, uint8_t *buffer, uint8_t *spare)
 
 	spiex_write_reg(0x0C, 0);
 
-	uint8_t *end = buffer + 0x200;
-	while (buffer < end)
+	uint32_t *cmd = page_cmds;
+	for (int word = 0; word < NAND_PAGE_WORDS; word++)
 	{
-		spiex_write_reg(0x08, 0x00);
-
-		*(uint32_t *) buffer = spiex_read_reg(0x10);
-		buffer += 4;
+		*cmd++ = 1; *cmd++ = (0x08 << 2) | 2; *cmd++ = 0x00; // pasa 4 bytes del buffer al registro
+		*cmd++ = 0; *cmd++ = (0x10 << 2) | 1;                // y se leen
 	}
-
-	end = spare + 0x10;
-	while (spare < end)
-	{
-		spiex_write_reg(0x08, 0x00);
-
-		*(uint32_t *)spare = spiex_read_reg(0x10);
-		spare += 4;
-	}
+	spiex_bulk(page_cmds, cmd - page_cmds, page_words, NAND_PAGE_WORDS);
+	memcpy(buffer, page_words, 0x200);
+	memcpy(spare, page_words + 0x200 / 4, 0x10);
 
 	return 0;
 }
@@ -175,7 +192,7 @@ int xbox_nand_erase_block(uint32_t lba)
 	spiex_write_reg(0x08, 0x55);
 	spiex_write_reg(0x08, 0x05);
 
-	if (xbox_nand_wait_ready(0x1000))
+	if (xbox_nand_wait_ready(0x8000))
 		return 0x8000 | xbox_nand_get_status();
 
 	return 0;
@@ -211,39 +228,29 @@ int xbox_nand_write_block(uint32_t lba, uint8_t *buffer, uint8_t *spare)
 
 	spiex_write_reg(0x0C, 0);
 
-	uint8_t *end = buffer + 0x200;
-	while (buffer < end)
+	memcpy(page_words, buffer, 0x200);
+	memcpy(page_words + 0x200 / 4, spare, 0x10);
+	uint32_t *cmd = page_cmds;
+	for (int word = 0; word < NAND_PAGE_WORDS; word++)
 	{
-		spiex_write_reg(0x10, *(uint32_t *)buffer);
-
-		spiex_write_reg(0x08, 0x01);
-
-		buffer += 4;
+		*cmd++ = 1; *cmd++ = (0x10 << 2) | 2; *cmd++ = page_words[word];
+		*cmd++ = 1; *cmd++ = (0x08 << 2) | 2; *cmd++ = 0x01;
 	}
+	spiex_bulk(page_cmds, cmd - page_cmds, NULL, 0);
 
-	end = spare + 0x10;
-	while (spare < end)
-	{
-		spiex_write_reg(0x10, *(uint32_t *)spare);
-
-		spiex_write_reg(0x08, 0x01);
-
-		spare += 4;
-	}
-
-	if (xbox_nand_wait_ready(0x1000))
+	if (xbox_nand_wait_ready(0x8000))
 		return 0x8000 | xbox_nand_get_status();
 
 	spiex_write_reg(0x0C, lba << 9);
 
-	if (xbox_nand_wait_ready(0x1000))
+	if (xbox_nand_wait_ready(0x8000))
 		return 0x8000 | xbox_nand_get_status();
 
 	spiex_write_reg(0x08, 0x55);
 	spiex_write_reg(0x08, 0xAA);
 	spiex_write_reg(0x08, 0x04);
 
-	if (xbox_nand_wait_ready(0x1000))
+	if (xbox_nand_wait_ready(0x8000))
 		return 0x8000 | xbox_nand_get_status();
 
 	return 0;
@@ -385,11 +392,13 @@ static int xbox_emmc_read_block_ext_csd(uint8_t * buf, int block, int is_block)
 	ret = xbox_emmc_wait_ints(0x21, 1500);
 	if (!ret)
 	{
-		for (int i = 0; i < 0x200; i += 4)
+		uint32_t *cmd = page_cmds;
+		for (int word = 0; word < EMMC_PAGE_WORDS; word++)
 		{
-			uint32_t data = spiex_read_reg(0x20);
-			memcpy(buf + i, &data, 4);
+			*cmd++ = 0; *cmd++ = (0x20 << 2) | 1;
 		}
+		spiex_bulk(page_cmds, cmd - page_cmds, page_words, EMMC_PAGE_WORDS);
+		memcpy(buf, page_words, 0x200);
 	}
 	//xbox_emmc_deselect_card();
 	return ret;
@@ -417,12 +426,13 @@ int xbox_emmc_write_block(int lba, uint8_t *buf)
 	//ret = xbox_emmc_wait_ints(1, 100);
 	//if (!ret)
 	{
-		for (int i = 0; i < 0x200; i += 4)
+		memcpy(page_words, buf, 0x200);
+		uint32_t *cmd = page_cmds;
+		for (int word = 0; word < EMMC_PAGE_WORDS; word++)
 		{
-			uint32_t data;
-			memcpy(&data, buf + i, 4);
-			spiex_write_reg(0x20, data);
+			*cmd++ = 1; *cmd++ = (0x20 << 2) | 2; *cmd++ = page_words[word];
 		}
+		spiex_bulk(page_cmds, cmd - page_cmds, NULL, 0);
 		ret = xbox_emmc_wait_ints(0x12, 1500);
 	}
 	//xbox_emmc_deselect_card();
