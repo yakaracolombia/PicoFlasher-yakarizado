@@ -37,43 +37,48 @@ pico_sdk_init()
 pico_define_boot_stage2(boot2 ${PICO_DEFAULT_BOOT_STAGE2_FILE})
 target_compile_definitions(boot2 PRIVATE PICO_FLASH_SPI_CLKDIV=4)
 
-# Tell CMake where to find the executable source file
-add_executable(${PROJECT_NAME} 
-    main.c
-	usb_descriptors.c
-	spiex.c
-	xbox.c
-	pio_spi.c
-	nuvoton_spi.c
-	isd1200.c
-	xell.c
-)
+# Dos firmwares del mismo código: el rápido (SPI a 25 MHz) y el seguro para cables largos (12,5 MHz).
+function(yk_picoflasher target clkdiv)
+	add_executable(${target}
+		main.c
+		usb_descriptors.c
+		spiex.c
+		xbox.c
+		pio_spi.c
+		nuvoton_spi.c
+		isd1200.c
+		xell.c
+	)
+	target_compile_definitions(${target} PRIVATE SPI_CLKDIV=${clkdiv})
 
-# Create map/bin/hex/uf2 files
-pico_add_extra_outputs(${PROJECT_NAME})
+	# Create map/bin/hex/uf2 files
+	pico_add_extra_outputs(${target})
 
-target_include_directories(${PROJECT_NAME} PUBLIC
-        ${CMAKE_CURRENT_LIST_DIR})
+	target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
-pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/spi.pio)
-pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/post.pio)
-pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/uart_rx.pio)
-pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/xbox_spi.pio)
+	foreach(pio spi post uart_rx xbox_spi)
+		pico_generate_pio_header(${target} ${CMAKE_CURRENT_LIST_DIR}/${pio}.pio
+			OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/pio/${target})
+	endforeach()
 
-# Link to pico_stdlib (gpio, time, etc. functions)
-target_link_libraries(${PROJECT_NAME}
-    pico_stdlib
-	pico_standard_link
-	tinyusb_device_unmarked
-	tinyusb_board
-	hardware_pio
-	hardware_spi
-	hardware_dma
-	pico_multicore
-)
+	# Link to pico_stdlib (gpio, time, etc. functions)
+	target_link_libraries(${target}
+		pico_stdlib
+		pico_standard_link
+		tinyusb_device_unmarked
+		tinyusb_board
+		hardware_pio
+		hardware_spi
+		hardware_dma
+		pico_multicore
+	)
 
-# Enable usb output, disable uart output
-pico_enable_stdio_usb(${PROJECT_NAME} 0)
-pico_enable_stdio_uart(${PROJECT_NAME} 0)
+	# Enable usb output, disable uart output
+	pico_enable_stdio_usb(${target} 0)
+	pico_enable_stdio_uart(${target} 0)
 
-pico_set_boot_stage2(${PROJECT_NAME} boot2)
+	pico_set_boot_stage2(${target} boot2)
+endfunction()
+
+yk_picoflasher(${PROJECT_NAME} 1)
+yk_picoflasher(${PROJECT_NAME}-seguro 2)

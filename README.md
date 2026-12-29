@@ -45,6 +45,17 @@ GP8 no tiene función de hardware UART1 RX (solo TX), así que la lectura usa un
 con PIO (`uart_rx.pio`), igual que el proyecto ESP32-S3 de la suite usa su propio UART1 por
 hardware en otro pin para lo mismo. El parser de CPU key/LDV (`xell.c`) es el mismo, portado a C.
 
+## v5.1: dos modos
+
+Cada release trae dos firmwares del mismo código; YK-Runner permite elegir cuál instalar.
+
+| Archivo | SPI con la consola | Cuándo |
+| --- | --- | --- |
+| `PicoFlasher.uf2` | 25 MHz | Rápido. Cables cortos. |
+| `PicoFlasher-seguro.uf2` | 12,5 MHz | Seguro. Cables largos o lecturas con errores. |
+
+El comando `GET_MODE` (0x94) responde 1 byte: 0 rápido, 1 seguro.
+
 ## v5.0: protocolo v4
 
 El firmware responde `4` a `GET_VERSION`:

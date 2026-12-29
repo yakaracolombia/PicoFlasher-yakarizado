@@ -122,7 +122,12 @@ queue_t usb_queue;
 #define GET_CAPABILITIES 0x93
 // Versión del release de GitHub, mayor*16+menor (0x50 = v5.0): la app la muestra y la compara con la
 // publicada. Subirla junto con cada release. El 1 es el v1.0.
-#define YAKARIZADO_FEATURES_VERSION 0x50
+#define YAKARIZADO_FEATURES_VERSION 0x51
+// 1 byte: 0 = modo rápido, 1 = modo seguro (SPI más lento, para cables largos). Desde v5.1.
+#define GET_MODE 0x94
+#ifndef SPI_CLKDIV
+#define SPI_CLKDIV 1
+#endif
 
 #define EMMC_DETECT 0x50
 #define EMMC_INIT 0x51
@@ -373,6 +378,11 @@ void tud_cdc_rx_cb(uint8_t itf)
 			{
 				uint8_t reply[5] = {'Y', 'K', 'Z', 'D', YAKARIZADO_FEATURES_VERSION};
 				tud_cdc_write(reply, sizeof(reply));
+			}
+			else if (cmd.cmd == GET_MODE)
+			{
+				uint8_t mode = SPI_CLKDIV > 1;
+				tud_cdc_write(&mode, 1);
 			}
 			if (cmd.cmd == ISD1200_INIT)
 			{

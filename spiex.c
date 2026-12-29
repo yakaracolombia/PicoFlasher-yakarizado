@@ -27,6 +27,10 @@
 #define XBOX_SPI_PIO pio1
 #define XBOX_SPI_SM 0
 
+#ifndef SPI_CLKDIV
+#define SPI_CLKDIV 1
+#endif
+
 extern void xbox_stop_smc();
 
 static int program_offset = -1;
@@ -38,8 +42,8 @@ void spiex_init()
 		return;
 
 	program_offset = pio_add_program(XBOX_SPI_PIO, &xbox_spi_program);
-	// Divisor 1 con clk_sys a 150 MHz: SPI a 25 MHz.
-	xbox_spi_init(XBOX_SPI_PIO, XBOX_SPI_SM, program_offset, 1, SPI_SS_N, SPI_CLK, SPI_MOSI, SPI_MISO);
+	// Con clk_sys a 150 MHz: divisor 1 = SPI a 25 MHz (rápido), divisor 2 = 12,5 MHz (seguro).
+	xbox_spi_init(XBOX_SPI_PIO, XBOX_SPI_SM, program_offset, SPI_CLKDIV, SPI_SS_N, SPI_CLK, SPI_MOSI, SPI_MISO);
 
 	if (tx_channel < 0)
 	{
