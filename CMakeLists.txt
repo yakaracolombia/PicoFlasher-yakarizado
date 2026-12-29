@@ -81,4 +81,4 @@ function(yk_picoflasher target clkdiv)
 endfunction()
 
 yk_picoflasher(${PROJECT_NAME} 1)
-yk_picoflasher(${PROJECT_NAME}-seguro 2)
+yk_picoflasher(${PROJECT_NAME}_seguro 2)

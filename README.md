@@ -52,7 +52,7 @@ Cada release trae dos firmwares del mismo código; YK-Runner permite elegir cuá
 | Archivo | SPI con la consola | Cuándo |
 | --- | --- | --- |
 | `PicoFlasher.uf2` | 25 MHz | Rápido. Cables cortos. |
-| `PicoFlasher-seguro.uf2` | 12,5 MHz | Seguro. Cables largos o lecturas con errores. |
+| `PicoFlasher_seguro.uf2` | 12,5 MHz | Seguro. Cables largos o lecturas con errores. |
 
 El comando `GET_MODE` (0x94) responde 1 byte: 0 rápido, 1 seguro.
 
