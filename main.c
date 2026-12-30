@@ -122,7 +122,7 @@ queue_t usb_queue;
 #define GET_CAPABILITIES 0x93
 // Versión del release de GitHub, mayor*16+menor (0x50 = v5.0): la app la muestra y la compara con la
 // publicada. Subirla junto con cada release. El 1 es el v1.0.
-#define YAKARIZADO_FEATURES_VERSION 0x51
+#define YAKARIZADO_FEATURES_VERSION 0x52
 // 1 byte: 0 = modo rápido, 1 = modo seguro (SPI más lento, para cables largos). Desde v5.1.
 #define GET_MODE 0x94
 #ifndef SPI_CLKDIV
@@ -277,7 +277,9 @@ void tud_cdc_rx_cb(uint8_t itf)
 
 			if (cmd.cmd == GET_VERSION)
 			{
-				uint32_t ver = 4;
+				// J-Runner 3.1.4 a 3.2.1 solo admiten 3 exacto ("firmware is too old" con cualquier otro).
+				// Se distingue por DTR: .NET abre el puerto sin activarlo y YK-Runner (pyserial) sí.
+				uint32_t ver = tud_cdc_connected() ? 4 : 3;
 				tud_cdc_write(&ver, 4);
 			}
 			else if (cmd.cmd == START_SMC || cmd.cmd == START_SMC_V4)

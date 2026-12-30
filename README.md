@@ -45,6 +45,19 @@ GP8 no tiene función de hardware UART1 RX (solo TX), así que la lectura usa un
 con PIO (`uart_rx.pio`), igual que el proyecto ESP32-S3 de la suite usa su propio UART1 por
 hardware en otro pin para lo mismo. El parser de CPU key/LDV (`xell.c`) es el mismo, portado a C.
 
+## v5.2: compatible otra vez con J-Runner
+
+J-Runner with Extras 3.1.4 a 3.2.1 solo admiten un firmware que responda `3` a `GET_VERSION` y con
+`4` mostraban «PicoFlasher firmware is too old». Ahora la respuesta depende de la señal DTR:
+
+| La app abre el puerto | `GET_VERSION` | Quién |
+| --- | --- | --- |
+| sin DTR | `3` | J-Runner (.NET) |
+| con DTR | `4` | YK-Runner (pyserial) |
+
+Las órdenes disponibles son las mismas en los dos casos. La versión del firmware yakarizado se
+pregunta aparte con `GET_CAPABILITIES` (0x93), que J-Runner no usa.
+
 ## v5.1: dos modos
 
 Cada release trae dos firmwares del mismo código; YK-Runner permite elegir cuál instalar.
@@ -58,7 +71,7 @@ El comando `GET_MODE` (0x94) responde 1 byte: 0 rápido, 1 seguro.
 
 ## v5.0: protocolo v4
 
-El firmware responde `4` a `GET_VERSION`:
+El firmware responde `4` a `GET_VERSION` (desde la 5.2, solo con DTR activo):
 
 - `WRITE_FLASH` y `EMMC_WRITE` devuelven el resultado real de la escritura (antes siempre 0).
 - `ERASE_FLASH` (0x05) borra un bloque.
